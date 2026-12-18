@@ -1,0 +1,385 @@
+name: Kotlin Build Bot
+
+# Dipicu oleh bot (ghbuild.triggerWorkflow) untuk base Kotlin/Android (Gradle).
+# Fitur: build cepat (cache Gradle, lint off, paralel), APK kecil (R8 + shrink resource + 1 ABI),
+# auto-fix otomatis (retry sampai 4x), signing otomatis supaya APK release bisa langsung di-install.
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'apk-release | apk-debug'
+        required: false
+        default: 'apk-release'
+        type: choice
+        options:
+          - apk-release
+          - apk-debug
+      release_tag:
+        description: 'Tag release yang berisi zip project (dari bot)'
+        required: true
+        type: string
+      abi:
+        description: 'arm64-v8a (kecil) | both (arm64 + armeabi-v7a)'
+        required: false
+        default: 'arm64-v8a'
+        type: choice
+        options:
+          - arm64-v8a
+          - both
+      autofix:
+        description: 'Auto-fix & retry otomatis jika build gagal'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Kotlin App
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Download project
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          echo "START_TS=$(date +%s)" >> "$GITHUB_ENV"
+          ASSET_API=""
+          for i in $(seq 1 15); do
+            echo "Mencari paket project ($i/15)..."
+            REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$TAG")
+            ASSET_API=$(echo "$REL" | jq -r '.assets[0].url // empty')
+            [ -n "$ASSET_API" ] && break
+            sleep 3
+          done
+          if [ -z "$ASSET_API" ]; then
+            echo "###BOT_ERROR_START###"
+            echo "Paket project tidak ditemukan di server build."
+            echo "###BOT_ERROR_END###"
+            exit 1
+          fi
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" -o project.zip "$ASSET_API"
+          echo "Ukuran zip: $(du -h project.zip | cut -f1)"
+          mkdir -p src_extracted && unzip -q -o project.zip -d src_extracted && rm -f project.zip
+
+      - name: Locate Gradle project
+        run: |
+          ROOT=$(find src_extracted -maxdepth 5 \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path '*/__MACOSX/*' -not -path '*/.*/*' -print | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$ROOT" ]; then
+            echo "###BOT_ERROR_START###"
+            echo "settings.gradle(.kts) tidak ditemukan di dalam zip."
+            echo "###BOT_ERROR_END###"
+            exit 1
+          fi
+          mv "$(dirname "$ROOT")" "$GITHUB_WORKSPACE/project"
+          cd "$GITHUB_WORKSPACE/project"
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/project" >> "$GITHUB_ENV"
+          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
+          # modul aplikasi (com.android.application)
+          APP_MODULE=""
+          for f in $(find . -maxdepth 3 \( -name build.gradle -o -name build.gradle.kts \) -not -path './buildSrc/*' -not -path '*/build/*' | sort); do
+            if grep -qE "com\.android\.application|android\.application|androidApplication" "$f"; then
+              d=$(dirname "$f"); d="${d#./}"; [ "$d" = "." ] && d=""
+              if [ -z "$APP_MODULE" ] || [ "$d" = "app" ]; then APP_MODULE="$d"; fi
+            fi
+          done
+          echo "APP_MODULE=$APP_MODULE" >> "$GITHUB_ENV"
+          APP_NAME=$(grep -oP "rootProject\.name\s*=\s*[\"']\K[^\"']+" settings.gradle* 2>/dev/null | head -1)
+          echo "APP_NAME=${APP_NAME:-app}" >> "$GITHUB_ENV"
+          echo "Project: ${APP_NAME:-app} • modul app: '${APP_MODULE:-<root>}'"
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then echo "NO_WRAPPER=true" >> "$GITHUB_ENV"; echo "Gradle wrapper tidak ada → pakai Gradle bawaan"; fi
+          chmod +x gradlew 2>/dev/null || true
+
+      - name: Setup Java 17 + 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+
+      - name: Install Gradle (tanpa wrapper)
+        if: env.NO_WRAPPER == 'true'
+        run: |
+          curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.10.2-bin.zip
+          unzip -q /tmp/gradle.zip -d /opt && echo "/opt/gradle-8.10.2/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Gradle (cache dependency)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+          add-job-summary: never
+
+      - name: Prepare SDK, Signing & Auto-Fix
+        run: |
+          mkdir -p /tmp/kb && cd "$PROJECT_DIR"
+          # ---- Android SDK: terima lisensi + pasang platform yang diminta project ----
+          SM="$(command -v sdkmanager || echo "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager")"
+          yes 2>/dev/null | "$SM" --licenses >/dev/null 2>&1 || true
+          for n in $(grep -rhoE "(compileSdk|targetSdk)(Version)?[^0-9\n]{0,24}[0-9]{2}" --include=build.gradle --include=build.gradle.kts --include=libs.versions.toml . 2>/dev/null | grep -oE "[0-9]{2}$" | sort -un | tail -2); do
+            [ -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms/android-$n" ] || { echo "Pasang platform android-$n"; "$SM" "platforms;android-$n" >/dev/null 2>&1 || true; }
+          done
+          # ---- keystore otomatis (supaya APK release terpasang di HP) ----
+          keytool -genkeypair -keystore /tmp/kb/kb.jks -storepass android -keypass android -alias kb \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Celestial Build, O=CelestialMD" >/dev/null 2>&1
+          echo "KB_KEYSTORE=/tmp/kb/kb.jks" >> "$GITHUB_ENV"
+          # ---- init script + helper auto-fix ----
+          cat > /tmp/kb/init.gradle << 'KB_INIT_EOF'
+          // Kotlin Build Bot — init script: build cepat + APK kecil + signing otomatis
+          def env = System.getenv()
+          def MINIFY = (env['KB_MINIFY'] ?: '1') != '0'
+          def KEYSTORE = env['KB_KEYSTORE']
+          def EXTRA_PRO = env['KB_EXTRA_PRO'] ? new File(env['KB_EXTRA_PRO']) : null
+
+          def setProp = { Object o, List names, Object v ->
+            for (n in names) { try { o."${n}" = v; return true } catch (Throwable ignored) { } }
+            return false
+          }
+
+          gradle.settingsEvaluated { settings ->
+            if (env['KB_JITPACK'] == '1') {
+              try { settings.dependencyResolutionManagement.repositories { maven { url = 'https://jitpack.io' } } }
+              catch (Throwable t) { println "kb: gagal menambah JitPack: ${t.message}" }
+            }
+          }
+
+          allprojects { Project p ->
+            // lint tidak perlu untuk membuat APK → build jauh lebih cepat
+            p.tasks.configureEach { t -> if (t.name.startsWith('lint')) t.enabled = false }
+
+            if (env['KB_SKIPMETA'] == '1') {
+              p.tasks.configureEach { t ->
+                if (t.class.name.contains('KotlinCompile')) {
+                  try { t.compilerOptions.freeCompilerArgs.add('-Xskip-metadata-version-check') }
+                  catch (Throwable ignored) { try { t.kotlinOptions.freeCompilerArgs += ['-Xskip-metadata-version-check'] } catch (Throwable ignored2) { } }
+                }
+              }
+            }
+
+            // didaftarkan SEBELUM script project dievaluasi → jalan setelah DSL project, sebelum AGP mengunci varian
+            p.afterEvaluate {
+              def a = p.extensions.findByName('android')
+              if (a == null || !p.plugins.hasPlugin('com.android.application')) return
+              try {
+                def sc = null
+                if (KEYSTORE && new File(KEYSTORE).exists()) {
+                  sc = a.signingConfigs.maybeCreate('kbSign')
+                  sc.storeFile = new File(KEYSTORE); sc.storePassword = 'android'; sc.keyAlias = 'kb'; sc.keyPassword = 'android'
+                }
+                a.buildTypes.configureEach { bt ->
+                  if (bt.name == 'release') {
+                    setProp(bt, ['isMinifyEnabled', 'minifyEnabled'], MINIFY)
+                    setProp(bt, ['isShrinkResources', 'shrinkResources'], MINIFY)
+                    setProp(bt, ['isDebuggable', 'debuggable'], false)
+                    if (MINIFY) {
+                      try { if (bt.proguardFiles.isEmpty()) bt.proguardFiles(a.getDefaultProguardFile('proguard-android-optimize.txt')) } catch (Throwable ignored) { }
+                      if (EXTRA_PRO != null && EXTRA_PRO.length() > 0) bt.proguardFiles(EXTRA_PRO)
+                    }
+                    if (sc != null) bt.signingConfig = sc
+                  }
+                }
+                def pk = null
+                try { pk = a.packaging } catch (Throwable ignored) { }
+                if (pk == null) { try { pk = a.packagingOptions } catch (Throwable ignored) { } }
+                if (pk != null) {
+                  try {
+                    ['/DebugProbesKt.bin', '/kotlin-tooling-metadata.json', '/META-INF/DEPENDENCIES', '/META-INF/*.version'].each { pk.resources.excludes.add(it) }
+                  } catch (Throwable ignored) { }
+                  if (env['KB_PICKFIRST'] == '1') {
+                    try { pk.resources.pickFirsts.add('**'); pk.jniLibs.pickFirsts.add('**/*.so') } catch (Throwable ignored) { }
+                  }
+                }
+              } catch (Throwable t) { println "kb: init script dilewati di ${p.path}: ${t.message}" }
+            }
+          }
+          KB_INIT_EOF
+          cat > /tmp/kb/autofix.sh << 'KB_AUTOFIX_EOF'
+          #!/usr/bin/env bash
+          # ===== KOTLIN BUILD — AUTO-FIX HELPER (di-source oleh step build) =====
+          mkdir -p /tmp/kb
+          FIXES=(); GRADLE_EXTRA=()
+          JDK_CUR="${JDK_CUR:-21}"
+          JVM_XMX="${JVM_XMX:-4g}"
+          KB_MINIFY="${KB_MINIFY:-1}"
+          KB_JITPACK=0; KB_SKIPMETA=0; KB_PICKFIRST=0
+          RETRY_NET=0; ATTEMPTS=0
+          EXTRA_PRO=/tmp/kb/extra-rules.pro
+          : > "$EXTRA_PRO"
+
+          _has()  { local k="$1" a; for a in "${FIXES[@]}"; do [ "$a" = "$k" ] && return 0; done; return 1; }
+          _mark() { FIXES+=("$1"); echo "$2" >> /tmp/kb/fixes.txt; echo "  🔧 AUTO-FIX: $2"; }
+          _gfiles() { find . \( -name build.gradle -o -name build.gradle.kts -o -name libs.versions.toml \) -not -path '*/build/*' -not -path './.gradle/*' 2>/dev/null; }
+          _sdkm() { if command -v sdkmanager >/dev/null 2>&1; then echo sdkmanager; else echo "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"; fi; }
+          _sdk_install() { local SM; SM="$(_sdkm)"; yes 2>/dev/null | "$SM" --licenses >/dev/null 2>&1 || true; "$SM" "$@" >/dev/null 2>&1 || true; }
+          _set_num() {   # $1 = compileSdk|minSdk, $2 = angka baru
+            local key="$1" v="$2" f
+            for f in $(_gfiles); do sed -i -E "/${key}/I s/([^0-9A-Za-z_.])[0-9]{2}([^0-9]|\$)/\1${v}\2/" "$f" 2>/dev/null || true; done
+          }
+          _use_jdk() {   # $1 = 17|21
+            local var="JAVA_HOME_${1}_X64" h
+            h="${!var}"
+            if [ -n "$h" ] && [ -d "$h" ]; then export JAVA_HOME="$h"; export PATH="$h/bin:$PATH"; JDK_CUR="$1"; return 0; fi
+            return 1
+          }
+
+          # return 0 = ada perubahan / layak di-retry, 1 = tidak ada yang bisa di-fix
+          apply_autofix() {
+            local LOG="$1" CH=1 n m mr
+
+            # 1) Memori Gradle/Kotlin kurang
+            if grep -qE "Java heap space|GC overhead limit exceeded|OutOfMemoryError|Metaspace|Expiring Daemon|daemon disappeared" "$LOG" && ! _has oom; then
+              JVM_XMX=6g; _mark oom "memori Gradle dinaikkan ke 6 GB"; CH=0
+            fi
+
+            # 2) Versi JDK tidak cocok
+            if grep -qE "Unsupported class file major version|Could not determine java version" "$LOG" && [ "$JDK_CUR" = "21" ] && ! _has jdk17; then
+              if _use_jdk 17; then _mark jdk17 "pindah ke JDK 17 (Gradle project belum support JDK 21)"; CH=0; fi
+            elif grep -qE "UnsupportedClassVersionError|requires Java (21|22)|Java 21" "$LOG" && [ "$JDK_CUR" = "17" ] && ! _has jdk21; then
+              if _use_jdk 21; then _mark jdk21 "pindah ke JDK 21 (project butuh Java lebih baru)"; CH=0; fi
+            fi
+
+            # 3) Komponen Android SDK
+            n=$(grep -oP "Failed to find target with hash string 'android-\K[0-9]+" "$LOG" | sort -n | tail -1)
+            if [ -z "$n" ]; then n=$(grep -oP "Failed to find Platform SDK with path: platforms;android-\K[0-9]+" "$LOG" | sort -n | tail -1); fi
+            if [ -n "$n" ] && ! _has "plat$n"; then _sdk_install "platforms;android-$n"; _mark "plat$n" "Android SDK platform $n dipasang otomatis"; CH=0; fi
+
+            m=$(grep -oP "Failed to find Build Tools revision \K[0-9.]+" "$LOG" | tail -1)
+            if [ -n "$m" ] && ! _has "bt$m"; then _sdk_install "build-tools;$m"; _mark "bt$m" "build-tools $m dipasang otomatis"; CH=0; fi
+
+            m=$(grep -oP "No version of NDK matched the requested version \K[0-9.]+" "$LOG" | tail -1)
+            if [ -n "$m" ] && ! _has "ndk$m"; then _sdk_install "ndk;$m"; _mark "ndk$m" "NDK $m dipasang otomatis"; CH=0; fi
+
+            m=$(grep -oP "CMake '\K[0-9.]+(?=' was not found)" "$LOG" | tail -1)
+            if [ -n "$m" ] && ! _has "cmake$m"; then _sdk_install "cmake;$m"; _mark "cmake$m" "CMake $m dipasang otomatis"; CH=0; fi
+
+            if grep -qiE "licen[cs]es? (have|has) not been accepted|Failed to install the following Android SDK packages" "$LOG" && ! _has licenses; then
+              _sdk_install "platform-tools"; _mark licenses "lisensi Android SDK diterima otomatis"; CH=0
+            fi
+
+            # 4) compileSdk / minSdk bentrok dengan library
+            n=$(grep -oP "compile against version \K[0-9]+" "$LOG" | sort -n | tail -1)
+            if [ -n "$n" ] && ! _has "compile$n"; then _sdk_install "platforms;android-$n"; _set_num compileSdk "$n"; _mark "compile$n" "compileSdk dinaikkan ke $n (dibutuhkan library)"; CH=0; fi
+            n=$(grep -oP "minSdkVersion [0-9]+ cannot be smaller than version \K[0-9]+" "$LOG" | sort -n | tail -1)
+            if [ -n "$n" ] && ! _has "min$n"; then _set_num minSdk "$n"; _mark "min$n" "minSdk dinaikkan ke $n (dibutuhkan library)"; CH=0; fi
+
+            # 5) R8 / shrink
+            if grep -qE "Missing classes? detected while running R8|missing_rules.txt" "$LOG" && ! _has r8rules; then
+              mr=$(find . -name missing_rules.txt -path '*build*' 2>/dev/null | head -3)
+              if [ -n "$mr" ]; then cat $mr >> "$EXTRA_PRO"; else echo "-dontwarn **" >> "$EXTRA_PRO"; fi
+              _mark r8rules "aturan R8 -dontwarn ditambahkan otomatis"; CH=0
+            elif grep -qE "R8:|ProGuard|Execution failed for task '[^']*(minify|shrinkRes|ShrinkRes)" "$LOG" && [ "$KB_MINIFY" = "1" ] && ! _has nominify; then
+              KB_MINIFY=0; _mark nominify "R8/shrink dimatikan karena project tidak kompatibel (APK lebih besar)"; CH=0
+            fi
+
+            # 6) Kotlin / JVM target
+            if grep -qE "incompatible version of Kotlin|Incompatible (Kotlin )?metadata|metadata version is [0-9.]+, expected version is" "$LOG" && ! _has skipmeta; then
+              KB_SKIPMETA=1; _mark skipmeta "cek versi metadata Kotlin dilewati"; CH=0
+            fi
+            if grep -qE "Inconsistent JVM-target compatibility" "$LOG" && ! _has jvmtarget; then
+              GRADLE_EXTRA+=("-Pkotlin.jvm.target.validation.mode=ignore"); _mark jvmtarget "validasi JVM target Kotlin diabaikan"; CH=0
+            fi
+
+            # 7) File duplikat saat packaging
+            if grep -qE "More than one file was found with OS independent path|files? found with path '|duplicate files during packaging|Duplicate path in APK" "$LOG" && ! _has pickfirst; then
+              KB_PICKFIRST=1; _mark pickfirst "file duplikat di APK diselesaikan otomatis (pickFirst)"; CH=0
+            fi
+
+            # 8) Dependensi tidak ditemukan → tambah repo JitPack
+            if grep -qE "Could not (find|resolve) " "$LOG" && ! _has jitpack; then
+              KB_JITPACK=1; _mark jitpack "repository JitPack ditambahkan"; CH=0
+            fi
+
+            # 9) Gangguan jaringan sementara → coba lagi
+            if grep -qE "Read timed out|Connection reset|Could not (GET|HEAD)|Premature end of Content-Length|Received status code 5[0-9][0-9]|Remote host terminated|SSLHandshake|Connect timed out" "$LOG" && [ "$RETRY_NET" -lt 2 ]; then
+              RETRY_NET=$((RETRY_NET+1)); _mark "net$RETRY_NET" "gangguan jaringan saat unduh dependensi — coba lagi"; sleep 8; CH=0
+            fi
+            return $CH
+          }
+
+          # pemakaian: build_with_autofix ./gradlew :app:assembleRelease [opsi...]
+          build_with_autofix() {
+            local attempt=0 max=4 rc
+            [ "${KB_AUTOFIX:-true}" = "false" ] && max=1
+            while :; do
+              attempt=$((attempt+1)); ATTEMPTS=$attempt; echo "$attempt" > /tmp/kb/attempts
+              echo "▶ Build percobaan $attempt/$max (JDK $JDK_CUR • Xmx$JVM_XMX • R8 $([ "$KB_MINIFY" = "1" ] && echo on || echo off))"
+              export KB_MINIFY KB_JITPACK KB_SKIPMETA KB_PICKFIRST KB_EXTRA_PRO="$EXTRA_PRO"
+              set +e
+              "$@" "-Dorg.gradle.jvmargs=-Xmx${JVM_XMX} -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" "-Pkotlin.daemon.jvm.options=-Xmx3g" "${GRADLE_EXTRA[@]}" 2>&1 | tee build_log.txt
+              rc=${PIPESTATUS[0]}
+              set -e
+              if [ "$rc" -eq 0 ]; then echo "$KB_MINIFY" > /tmp/kb/minify; return 0; fi
+              if [ "$attempt" -ge "$max" ]; then return 1; fi
+              echo "⚠ Build gagal — mencari auto-fix…"
+              if apply_autofix build_log.txt; then echo "🔁 Mencoba ulang setelah auto-fix…"; else echo "(tidak ada auto-fix yang cocok)"; echo "$KB_MINIFY" > /tmp/kb/minify; return 1; fi
+            done
+          }
+          KB_AUTOFIX_EOF
+          bash -n /tmp/kb/autofix.sh && echo "✅ Auto-fix helper siap"
+
+      - name: Build APK
+        run: |
+          cd "$PROJECT_DIR"
+          source /tmp/kb/autofix.sh
+          export KB_AUTOFIX="${{ inputs.autofix }}"
+          BT="${{ inputs.build_type }}"
+          [ "$BT" = "apk-debug" ] && VAR=Debug || VAR=Release
+          if [ "${{ inputs.abi }}" = "both" ]; then ABI="arm64-v8a,armeabi-v7a"; else ABI="arm64-v8a"; fi
+          if [ -n "$APP_MODULE" ]; then TASK=":${APP_MODULE//\//:}:assemble$VAR"; else TASK="assemble$VAR"; fi
+          if [ -x ./gradlew ] && [ "${NO_WRAPPER:-}" != "true" ]; then G=./gradlew; else G=gradle; fi
+          echo "Task: $TASK • ABI: $ABI • Auto-fix: $KB_AUTOFIX • Gradle: $G"
+          [ "$VAR" = "Debug" ] && export KB_MINIFY=0
+          if ! build_with_autofix $G "$TASK" -I /tmp/kb/init.gradle --console=plain --warning-mode=none \
+               --parallel --build-cache --max-workers=4 -Dorg.gradle.vfs.watch=false -Pkotlin.incremental=false \
+               "-Pandroid.injected.build.abi=$ABI"; then
+            echo "###BOT_ERROR_START###"
+            echo "❌ Build APK ${VAR} gagal (auto-fix dicoba: $(cat /tmp/kb/fixes.txt 2>/dev/null | paste -sd ',' - || true))."
+            echo ""
+            grep -E "^e: |error:|FAILURE|What went wrong|Execution failed|Could not|BUILD FAILED|Unresolved reference|not found" build_log.txt | sort -u | tail -25 || tail -30 build_log.txt
+            echo "###BOT_ERROR_END###"
+            exit 1
+          fi
+          echo "✅ Build APK ${VAR} selesai"
+
+      - name: Prepare Output Files
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          BT="${{ inputs.build_type }}"; [ "$BT" = "apk-debug" ] && W=debug || W=release
+          SRC="${APP_MODULE:-.}/build/outputs/apk"
+          APK=$(find "$SRC" -name "*.apk" -not -name "*androidTest*" 2>/dev/null | grep -i "/$W\|$W/" | xargs -r ls -S | head -1)
+          [ -z "$APK" ] && APK=$(find . -path "*/build/outputs/apk/*" -name "*.apk" -not -name "*androidTest*" | xargs -r ls -S | head -1)
+          if [ -z "$APK" ]; then echo "###BOT_ERROR_START###"; echo "APK tidak ditemukan setelah build."; echo "###BOT_ERROR_END###"; exit 1; fi
+          OUT="$GITHUB_WORKSPACE/output/${APP_NAME}_${W}_$(date +%Y%m%d_%H%M%S).apk"
+          cp "$APK" "$OUT"
+          SIZE=$(stat -c%s "$OUT")
+          SECS=$(( $(date +%s) - START_TS ))
+          FIXES_JSON=$( (cat /tmp/kb/fixes.txt 2>/dev/null || true) | jq -Rn '[inputs|select(length>0)]' )
+          jq -n --argjson fixes "$FIXES_JSON" --arg abi "${{ inputs.abi }}" --arg attempts "$(cat /tmp/kb/attempts 2>/dev/null || echo 1)" \
+            --arg minify "$(cat /tmp/kb/minify 2>/dev/null || echo 0)" --argjson size "$SIZE" --argjson secs "$SECS" --arg type "$W" \
+            '{fixes:$fixes, abi:$abi, attempts:($attempts|tonumber), minify:($minify=="1"), size:$size, seconds:$secs, type:$type}' > "$GITHUB_WORKSPACE/output/build-info.json"
+          ls -lh "$GITHUB_WORKSPACE/output"; cat "$GITHUB_WORKSPACE/output/build-info.json"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-build-${{ inputs.build_type }}-${{ github.run_number }}
+          path: output/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Build Summary
+        if: always()
+        run: |
+          echo "## 🤖 Kotlin Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Build: ${{ inputs.build_type }} • ABI: ${{ inputs.abi }} • Auto-fix: ${{ inputs.autofix }}" >> $GITHUB_STEP_SUMMARY
+          cat output/build-info.json >> $GITHUB_STEP_SUMMARY 2>/dev/null || true
