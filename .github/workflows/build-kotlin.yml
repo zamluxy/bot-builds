@@ -280,14 +280,33 @@ jobs:
           CiAgICBpZiBhcHBseV9hdXRvZml4IGJ1aWxkX2xvZy50eHQ7IHRoZW4gZWNobyAi8J+UgSBNZW5jb2JhIHVsYW5nIHNldGVsYWgg
           YXV0by1maXjigKYiOyBlbHNlIGVjaG8gIih0aWRhayBhZGEgYXV0by1maXggeWFuZyBjb2NvaykiOyBlY2hvICIkS0JfTUlOSUZZ
           IiA+IC90bXAva2IvbWluaWZ5OyByZXR1cm4gMTsgZmkKICBkb25lCn0KCiMgY2FyaSBBUEsgaGFzaWwgYnVpbGQgZGkgcHJvamVj
-          dCBtYW5hIHB1bjogdXRhbWFrYW4geWFuZyBiYXJ1IGRpYnVhdCAmIGNvY29rIGRlbmdhbiB0aXBlIGJ1aWxkLCBhbWJpbCB5YW5n
-          IHRlcmJlc2FyCmZpbmRfYXBrKCkgewogIGxvY2FsIFc9IiQxIiBhbGwgcHJlZgogIGFsbD0kKGZpbmQgLiAtcGF0aCAnKi9idWls
-          ZC9vdXRwdXRzL2Fway8qJyAtbmFtZSAnKi5hcGsnIC1ub3QgLW5hbWUgJyphbmRyb2lkVGVzdConIC1ub3QgLXBhdGggJyovYW5k
-          cm9pZFRlc3QvKicgLW5ld2VyIC90bXAva2Ivc3RhcnQgMj4vZGV2L251bGwpCiAgWyAteiAiJGFsbCIgXSAmJiBhbGw9JChmaW5k
-          IC4gLXBhdGggJyovYnVpbGQvb3V0cHV0cy9hcGsvKicgLW5hbWUgJyouYXBrJyAtbm90IC1uYW1lICcqYW5kcm9pZFRlc3QqJyAt
-          bm90IC1wYXRoICcqL2FuZHJvaWRUZXN0LyonIDI+L2Rldi9udWxsKQogIFsgLXogIiRhbGwiIF0gJiYgcmV0dXJuIDAKICBwcmVm
-          PSQocHJpbnRmICclc1xuJyAiJGFsbCIgfCBncmVwIC1pICIkVyIgfHwgdHJ1ZSkKICBbIC16ICIkcHJlZiIgXSAmJiBwcmVmPSIk
-          YWxsIgogIHByaW50ZiAnJXNcbicgIiRwcmVmIiB8IHhhcmdzIC1kICdcbicgbHMgLVMgfCBoZWFkIC0xCn0=
+          dCBtYW5hIHB1biAodmFyaWFuL2ZsYXZvci9tb2R1bC9sb2thc2kgYXBhIHB1bikuCiMgVXJ1dGFuOiAoMSkgb3V0cHV0LW1ldGFk
+          YXRhLmpzb24gbWlsaWsgQUdQICAoMikgKi5hcGsgZGkgYnVpbGQvb3V0cHV0cyAgKDMpICouYXBrIGRpIGJ1aWxkLyAgKDQpICou
+          YXBrIGRpIG1hbmEgc2FqYS4KIyBVdGFtYWthbiB5YW5nIGNvY29rIGRlbmdhbiB0aXBlIGJ1aWxkICgkMSksIGxhbHUgYW1iaWwg
+          eWFuZyB0ZXJiZXNhci4KX3BpY2soKSB7IGxvY2FsIFc9IiQxIiBhbGw9IiQyIiBwcmVmOyBbIC16ICIkYWxsIiBdICYmIHJldHVy
+          biAxOyBwcmVmPSQocHJpbnRmICclc1xuJyAiJGFsbCIgfCBncmVwIC1pICIkVyIgfHwgdHJ1ZSk7IFsgLXogIiRwcmVmIiBdICYm
+          IHByZWY9IiRhbGwiOyBwcmludGYgJyVzXG4nICIkcHJlZiIgfCB4YXJncyAtZCAnXG4nIGxzIC1TIHwgaGVhZCAtMTsgcmV0dXJu
+          IDA7IH0KZmluZF9hcGsoKSB7CiAgbG9jYWwgVz0iJDEiIGFsbD0iIiBtIGQgZiByCiAgd2hpbGUgSUZTPSByZWFkIC1yIG07IGRv
+          CiAgICBbIC16ICIkbSIgXSAmJiBjb250aW51ZTsgZD0kKGRpcm5hbWUgIiRtIikKICAgIGZvciBmIGluICQoZ3JlcCAtb1AgJyJv
+          dXRwdXRGaWxlIlxzKjpccyoiXEtbXiJdKycgIiRtIiAyPi9kZXYvbnVsbCk7IGRvIFsgLWYgIiRkLyRmIiBdICYmIGFsbD0iJGFs
+          bCRkLyRmIiQnXG4nOyBkb25lCiAgZG9uZSA8IDwoZmluZCAuIC1wYXRoICcqL2J1aWxkL291dHB1dHMvYXBrLyonIC1uYW1lIG91
+          dHB1dC1tZXRhZGF0YS5qc29uIC1ub3QgLXBhdGggJyovYW5kcm9pZFRlc3QvKicgMj4vZGV2L251bGwpCiAgcj0kKF9waWNrICIk
+          VyIgIiRhbGwiKSAmJiBbIC1uICIkciIgXSAmJiB7IGVjaG8gIiRyIjsgcmV0dXJuIDA7IH0KICBsb2NhbCBYPSItbm90IC1uYW1l
+          ICphbmRyb2lkVGVzdCogLW5vdCAtcGF0aCAqL2FuZHJvaWRUZXN0LyoiCiAgYWxsPSQoZmluZCAuIC1wYXRoICcqL2J1aWxkL291
+          dHB1dHMvKicgLWluYW1lICcqLmFwaycgJFggMj4vZGV2L251bGwpCiAgcj0kKF9waWNrICIkVyIgIiRhbGwiKSAmJiBbIC1uICIk
+          ciIgXSAmJiB7IGVjaG8gIiRyIjsgcmV0dXJuIDA7IH0KICBhbGw9JChmaW5kIC4gLXBhdGggJyovYnVpbGQvKicgLWluYW1lICcq
+          LmFwaycgJFggMj4vZGV2L251bGwpCiAgcj0kKF9waWNrICIkVyIgIiRhbGwiKSAmJiBbIC1uICIkciIgXSAmJiB7IGVjaG8gIiRy
+          IjsgcmV0dXJuIDA7IH0KICBhbGw9JChmaW5kIC4gLWluYW1lICcqLmFwaycgJFggLW5vdCAtcGF0aCAnKi9ub2RlX21vZHVsZXMv
+          KicgMj4vZGV2L251bGwpCiAgcj0kKF9waWNrICIkVyIgIiRhbGwiKSAmJiBbIC1uICIkciIgXSAmJiB7IGVjaG8gIiRyIjsgcmV0
+          dXJuIDA7IH0KICByZXR1cm4gMAp9CgojIHJpbmdrYXNhbiBzaW5na2F0IHVudHVrIHBlc2FuIGVycm9yIChtYWtzIH4xMCBiYXJp
+          cywgaW5mbyB0ZXJwZW50aW5nIGRpIGFraGlyKQphcGtfZGlhZ25vc3RpY3MoKSB7CiAgbG9jYWwgbQogIGVjaG8gIkFraGlyIGxv
+          ZyBidWlsZDoiOyB0YWlsIC0zIGJ1aWxkX2xvZy50eHQgfCBjdXQgLWMxLTExMAogIGVjaG8gIkJlcmthcyBBUEsvQUFCOiAkKGZp
+          bmQgLiBcKCAtaW5hbWUgJyouYXBrJyAtbyAtaW5hbWUgJyouYWFiJyBcKSAtbm90IC1wYXRoICcqL25vZGVfbW9kdWxlcy8qJyAy
+          Pi9kZXYvbnVsbCB8IGhlYWQgLTQgfCBwYXN0ZSAtc2QgJyAnIC0pIgogIGZvciBtIGluICQoZmluZCAuIC1wYXRoICcqL2J1aWxk
+          L291dHB1dHMvYXBrLyonIC1uYW1lIG91dHB1dC1tZXRhZGF0YS5qc29uIDI+L2Rldi9udWxsIHwgaGVhZCAtMik7IGRvCiAgICBl
+          Y2hvICJtZXRhZGF0YSAkbTogJCh0ciAtZCAnIFxuJyA8ICIkbSIgfCBjdXQgLWMxLTE1MCkiCiAgZG9uZQogIGVjaG8gIklzaSBv
+          dXRwdXRzOiAkKGZpbmQgLiAtcGF0aCAnKi9idWlsZC9vdXRwdXRzLyonIC1tYXhkZXB0aCA2IC1taW5kZXB0aCA0IC10eXBlIGQg
+          Mj4vZGV2L251bGwgfCBzZWQgJ3MjLiovYnVpbGQvb3V0cHV0cy8jIycgfCBoZWFkIC04IHwgcGFzdGUgLXNkICcgJyAtKSIKfQ==
           KB_B64
           bash -n /tmp/kb/autofix.sh && echo "✅ Auto-fix helper siap"
 
@@ -325,7 +344,12 @@ jobs:
             KB_TASK="assemble$VAR"; build_with_autofix || true; APK=$(find_apk "$W")
           fi
           if [ -z "$APK" ]; then
-            fail "Build selesai tapi file APK tidak ditemukan (task $KB_TASK, modul app: '${APP_MODULE:-<root>}')." bash -c "echo 'Isi build/outputs:'; find . -path '*/build/outputs/*' -type f 2>/dev/null | head -8; echo 'Akhir log build:'; tail -8 build_log.txt"
+            echo "⚠ APK masih belum ketemu — coba sekali lagi tanpa filter ABI"
+            NEW=(); for x in "${KB_ARGS[@]}"; do case "$x" in -Pandroid.injected.build.abi=*) ;; *) NEW+=("$x");; esac; done; KB_ARGS=("${NEW[@]}")
+            build_with_autofix || true; APK=$(find_apk "$W")
+          fi
+          if [ -z "$APK" ]; then
+            fail "Build selesai tapi file APK tidak ditemukan (task $KB_TASK, modul app: '${APP_MODULE:-<root>}')." apk_diagnostics
           fi
           echo "$APK" > /tmp/kb/apk_path
           echo "✅ Build ${VAR} selesai → $APK ($(du -h "$APK" | cut -f1))"
