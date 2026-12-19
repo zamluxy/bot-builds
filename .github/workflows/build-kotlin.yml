@@ -132,232 +132,210 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Celestial Build, O=CelestialMD" >/dev/null 2>&1
           echo "KB_KEYSTORE=/tmp/kb/kb.jks" >> "$GITHUB_ENV"
           # ---- init script + helper auto-fix ----
-          cat > /tmp/kb/init.gradle << 'KB_INIT_EOF'
-          // Kotlin Build Bot — init script: build cepat + APK kecil + signing otomatis
-          def env = System.getenv()
-          def MINIFY = (env['KB_MINIFY'] ?: '1') != '0'
-          def KEYSTORE = env['KB_KEYSTORE']
-          def EXTRA_PRO = env['KB_EXTRA_PRO'] ? new File(env['KB_EXTRA_PRO']) : null
-
-          def setProp = { Object o, List names, Object v ->
-            for (n in names) { try { o."${n}" = v; return true } catch (Throwable ignored) { } }
-            return false
-          }
-
-          gradle.settingsEvaluated { settings ->
-            if (env['KB_JITPACK'] == '1') {
-              try { settings.dependencyResolutionManagement.repositories { maven { url = 'https://jitpack.io' } } }
-              catch (Throwable t) { println "kb: gagal menambah JitPack: ${t.message}" }
-            }
-          }
-
-          allprojects { Project p ->
-            // lint tidak perlu untuk membuat APK → build jauh lebih cepat
-            p.tasks.configureEach { t -> if (t.name.startsWith('lint')) t.enabled = false }
-
-            if (env['KB_SKIPMETA'] == '1') {
-              p.tasks.configureEach { t ->
-                if (t.class.name.contains('KotlinCompile')) {
-                  try { t.compilerOptions.freeCompilerArgs.add('-Xskip-metadata-version-check') }
-                  catch (Throwable ignored) { try { t.kotlinOptions.freeCompilerArgs += ['-Xskip-metadata-version-check'] } catch (Throwable ignored2) { } }
-                }
-              }
-            }
-
-            // didaftarkan SEBELUM script project dievaluasi → jalan setelah DSL project, sebelum AGP mengunci varian
-            p.afterEvaluate {
-              def a = p.extensions.findByName('android')
-              if (a == null || !p.plugins.hasPlugin('com.android.application')) return
-              try {
-                def sc = null
-                if (KEYSTORE && new File(KEYSTORE).exists()) {
-                  sc = a.signingConfigs.maybeCreate('kbSign')
-                  sc.storeFile = new File(KEYSTORE); sc.storePassword = 'android'; sc.keyAlias = 'kb'; sc.keyPassword = 'android'
-                }
-                a.buildTypes.configureEach { bt ->
-                  if (bt.name == 'release') {
-                    setProp(bt, ['isMinifyEnabled', 'minifyEnabled'], MINIFY)
-                    setProp(bt, ['isShrinkResources', 'shrinkResources'], MINIFY)
-                    setProp(bt, ['isDebuggable', 'debuggable'], false)
-                    if (MINIFY) {
-                      try { if (bt.proguardFiles.isEmpty()) bt.proguardFiles(a.getDefaultProguardFile('proguard-android-optimize.txt')) } catch (Throwable ignored) { }
-                      if (EXTRA_PRO != null && EXTRA_PRO.length() > 0) bt.proguardFiles(EXTRA_PRO)
-                    }
-                    if (sc != null) bt.signingConfig = sc
-                  }
-                }
-                def pk = null
-                try { pk = a.packaging } catch (Throwable ignored) { }
-                if (pk == null) { try { pk = a.packagingOptions } catch (Throwable ignored) { } }
-                if (pk != null) {
-                  try {
-                    ['/DebugProbesKt.bin', '/kotlin-tooling-metadata.json', '/META-INF/DEPENDENCIES', '/META-INF/*.version'].each { pk.resources.excludes.add(it) }
-                  } catch (Throwable ignored) { }
-                  if (env['KB_PICKFIRST'] == '1') {
-                    try { pk.resources.pickFirsts.add('**'); pk.jniLibs.pickFirsts.add('**/*.so') } catch (Throwable ignored) { }
-                  }
-                }
-              } catch (Throwable t) { println "kb: init script dilewati di ${p.path}: ${t.message}" }
-            }
-          }
-          KB_INIT_EOF
-          cat > /tmp/kb/autofix.sh << 'KB_AUTOFIX_EOF'
-          #!/usr/bin/env bash
-          # ===== KOTLIN BUILD — AUTO-FIX HELPER (di-source oleh step build) =====
-          mkdir -p /tmp/kb
-          FIXES=(); GRADLE_EXTRA=()
-          JDK_CUR="${JDK_CUR:-21}"
-          JVM_XMX="${JVM_XMX:-4g}"
-          KB_MINIFY="${KB_MINIFY:-1}"
-          KB_JITPACK=0; KB_SKIPMETA=0; KB_PICKFIRST=0
-          RETRY_NET=0; ATTEMPTS=0
-          EXTRA_PRO=/tmp/kb/extra-rules.pro
-          : > "$EXTRA_PRO"
-
-          _has()  { local k="$1" a; for a in "${FIXES[@]}"; do [ "$a" = "$k" ] && return 0; done; return 1; }
-          _mark() { FIXES+=("$1"); echo "$2" >> /tmp/kb/fixes.txt; echo "  🔧 AUTO-FIX: $2"; }
-          _gfiles() { find . \( -name build.gradle -o -name build.gradle.kts -o -name libs.versions.toml \) -not -path '*/build/*' -not -path './.gradle/*' 2>/dev/null; }
-          _sdkm() { if command -v sdkmanager >/dev/null 2>&1; then echo sdkmanager; else echo "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"; fi; }
-          _sdk_install() { local SM; SM="$(_sdkm)"; yes 2>/dev/null | "$SM" --licenses >/dev/null 2>&1 || true; "$SM" "$@" >/dev/null 2>&1 || true; }
-          _set_num() {   # $1 = compileSdk|minSdk, $2 = angka baru
-            local key="$1" v="$2" f
-            for f in $(_gfiles); do sed -i -E "/${key}/I s/([^0-9A-Za-z_.])[0-9]{2}([^0-9]|\$)/\1${v}\2/" "$f" 2>/dev/null || true; done
-          }
-          _use_jdk() {   # $1 = 17|21
-            local var="JAVA_HOME_${1}_X64" h
-            h="${!var}"
-            if [ -n "$h" ] && [ -d "$h" ]; then export JAVA_HOME="$h"; export PATH="$h/bin:$PATH"; JDK_CUR="$1"; return 0; fi
-            return 1
-          }
-
-          # return 0 = ada perubahan / layak di-retry, 1 = tidak ada yang bisa di-fix
-          apply_autofix() {
-            local LOG="$1" CH=1 n m mr
-
-            # 1) Memori Gradle/Kotlin kurang
-            if grep -qE "Java heap space|GC overhead limit exceeded|OutOfMemoryError|Metaspace|Expiring Daemon|daemon disappeared" "$LOG" && ! _has oom; then
-              JVM_XMX=6g; _mark oom "memori Gradle dinaikkan ke 6 GB"; CH=0
-            fi
-
-            # 2) Versi JDK tidak cocok
-            if grep -qE "Unsupported class file major version|Could not determine java version" "$LOG" && [ "$JDK_CUR" = "21" ] && ! _has jdk17; then
-              if _use_jdk 17; then _mark jdk17 "pindah ke JDK 17 (Gradle project belum support JDK 21)"; CH=0; fi
-            elif grep -qE "UnsupportedClassVersionError|requires Java (21|22)|Java 21" "$LOG" && [ "$JDK_CUR" = "17" ] && ! _has jdk21; then
-              if _use_jdk 21; then _mark jdk21 "pindah ke JDK 21 (project butuh Java lebih baru)"; CH=0; fi
-            fi
-
-            # 3) Komponen Android SDK
-            n=$(grep -oP "Failed to find target with hash string 'android-\K[0-9]+" "$LOG" | sort -n | tail -1)
-            if [ -z "$n" ]; then n=$(grep -oP "Failed to find Platform SDK with path: platforms;android-\K[0-9]+" "$LOG" | sort -n | tail -1); fi
-            if [ -n "$n" ] && ! _has "plat$n"; then _sdk_install "platforms;android-$n"; _mark "plat$n" "Android SDK platform $n dipasang otomatis"; CH=0; fi
-
-            m=$(grep -oP "Failed to find Build Tools revision \K[0-9.]+" "$LOG" | tail -1)
-            if [ -n "$m" ] && ! _has "bt$m"; then _sdk_install "build-tools;$m"; _mark "bt$m" "build-tools $m dipasang otomatis"; CH=0; fi
-
-            m=$(grep -oP "No version of NDK matched the requested version \K[0-9.]+" "$LOG" | tail -1)
-            if [ -n "$m" ] && ! _has "ndk$m"; then _sdk_install "ndk;$m"; _mark "ndk$m" "NDK $m dipasang otomatis"; CH=0; fi
-
-            m=$(grep -oP "CMake '\K[0-9.]+(?=' was not found)" "$LOG" | tail -1)
-            if [ -n "$m" ] && ! _has "cmake$m"; then _sdk_install "cmake;$m"; _mark "cmake$m" "CMake $m dipasang otomatis"; CH=0; fi
-
-            if grep -qiE "licen[cs]es? (have|has) not been accepted|Failed to install the following Android SDK packages" "$LOG" && ! _has licenses; then
-              _sdk_install "platform-tools"; _mark licenses "lisensi Android SDK diterima otomatis"; CH=0
-            fi
-
-            # 4) compileSdk / minSdk bentrok dengan library
-            n=$(grep -oP "compile against version \K[0-9]+" "$LOG" | sort -n | tail -1)
-            if [ -n "$n" ] && ! _has "compile$n"; then _sdk_install "platforms;android-$n"; _set_num compileSdk "$n"; _mark "compile$n" "compileSdk dinaikkan ke $n (dibutuhkan library)"; CH=0; fi
-            n=$(grep -oP "minSdkVersion [0-9]+ cannot be smaller than version \K[0-9]+" "$LOG" | sort -n | tail -1)
-            if [ -n "$n" ] && ! _has "min$n"; then _set_num minSdk "$n"; _mark "min$n" "minSdk dinaikkan ke $n (dibutuhkan library)"; CH=0; fi
-
-            # 5) R8 / shrink
-            if grep -qE "Missing classes? detected while running R8|missing_rules.txt" "$LOG" && ! _has r8rules; then
-              mr=$(find . -name missing_rules.txt -path '*build*' 2>/dev/null | head -3)
-              if [ -n "$mr" ]; then cat $mr >> "$EXTRA_PRO"; else echo "-dontwarn **" >> "$EXTRA_PRO"; fi
-              _mark r8rules "aturan R8 -dontwarn ditambahkan otomatis"; CH=0
-            elif grep -qE "R8:|ProGuard|Execution failed for task '[^']*(minify|shrinkRes|ShrinkRes)" "$LOG" && [ "$KB_MINIFY" = "1" ] && ! _has nominify; then
-              KB_MINIFY=0; _mark nominify "R8/shrink dimatikan karena project tidak kompatibel (APK lebih besar)"; CH=0
-            fi
-
-            # 6) Kotlin / JVM target
-            if grep -qE "incompatible version of Kotlin|Incompatible (Kotlin )?metadata|metadata version is [0-9.]+, expected version is" "$LOG" && ! _has skipmeta; then
-              KB_SKIPMETA=1; _mark skipmeta "cek versi metadata Kotlin dilewati"; CH=0
-            fi
-            if grep -qE "Inconsistent JVM-target compatibility" "$LOG" && ! _has jvmtarget; then
-              GRADLE_EXTRA+=("-Pkotlin.jvm.target.validation.mode=ignore"); _mark jvmtarget "validasi JVM target Kotlin diabaikan"; CH=0
-            fi
-
-            # 7) File duplikat saat packaging
-            if grep -qE "More than one file was found with OS independent path|files? found with path '|duplicate files during packaging|Duplicate path in APK" "$LOG" && ! _has pickfirst; then
-              KB_PICKFIRST=1; _mark pickfirst "file duplikat di APK diselesaikan otomatis (pickFirst)"; CH=0
-            fi
-
-            # 8) Dependensi tidak ditemukan → tambah repo JitPack
-            if grep -qE "Could not (find|resolve) " "$LOG" && ! _has jitpack; then
-              KB_JITPACK=1; _mark jitpack "repository JitPack ditambahkan"; CH=0
-            fi
-
-            # 9) Gangguan jaringan sementara → coba lagi
-            if grep -qE "Read timed out|Connection reset|Could not (GET|HEAD)|Premature end of Content-Length|Received status code 5[0-9][0-9]|Remote host terminated|SSLHandshake|Connect timed out" "$LOG" && [ "$RETRY_NET" -lt 2 ]; then
-              RETRY_NET=$((RETRY_NET+1)); _mark "net$RETRY_NET" "gangguan jaringan saat unduh dependensi — coba lagi"; sleep 8; CH=0
-            fi
-            return $CH
-          }
-
-          # pemakaian: build_with_autofix ./gradlew :app:assembleRelease [opsi...]
-          build_with_autofix() {
-            local attempt=0 max=4 rc
-            [ "${KB_AUTOFIX:-true}" = "false" ] && max=1
-            while :; do
-              attempt=$((attempt+1)); ATTEMPTS=$attempt; echo "$attempt" > /tmp/kb/attempts
-              echo "▶ Build percobaan $attempt/$max (JDK $JDK_CUR • Xmx$JVM_XMX • R8 $([ "$KB_MINIFY" = "1" ] && echo on || echo off))"
-              export KB_MINIFY KB_JITPACK KB_SKIPMETA KB_PICKFIRST KB_EXTRA_PRO="$EXTRA_PRO"
-              set +e
-              "$@" "-Dorg.gradle.jvmargs=-Xmx${JVM_XMX} -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" "-Pkotlin.daemon.jvm.options=-Xmx3g" "${GRADLE_EXTRA[@]}" 2>&1 | tee build_log.txt
-              rc=${PIPESTATUS[0]}
-              set -e
-              if [ "$rc" -eq 0 ]; then echo "$KB_MINIFY" > /tmp/kb/minify; return 0; fi
-              if [ "$attempt" -ge "$max" ]; then return 1; fi
-              echo "⚠ Build gagal — mencari auto-fix…"
-              if apply_autofix build_log.txt; then echo "🔁 Mencoba ulang setelah auto-fix…"; else echo "(tidak ada auto-fix yang cocok)"; echo "$KB_MINIFY" > /tmp/kb/minify; return 1; fi
-            done
-          }
-          KB_AUTOFIX_EOF
+          base64 -d > /tmp/kb/init.gradle << 'KB_B64'
+          Ly8gS290bGluIEJ1aWxkIEJvdCDigJQgaW5pdCBzY3JpcHQ6IGJ1aWxkIGNlcGF0ICsgQVBLIGtlY2lsICsgc2lnbmluZyBvdG9t
+          YXRpcwpkZWYgZW52ID0gU3lzdGVtLmdldGVudigpCmRlZiBNSU5JRlkgPSAoZW52WydLQl9NSU5JRlknXSA/OiAnMScpICE9ICcw
+          JwpkZWYgS0VZU1RPUkUgPSBlbnZbJ0tCX0tFWVNUT1JFJ10KZGVmIEVYVFJBX1BSTyA9IGVudlsnS0JfRVhUUkFfUFJPJ10gPyBu
+          ZXcgRmlsZShlbnZbJ0tCX0VYVFJBX1BSTyddKSA6IG51bGwKCmRlZiBzZXRQcm9wID0geyBPYmplY3QgbywgTGlzdCBuYW1lcywg
+          T2JqZWN0IHYgLT4KICBmb3IgKG4gaW4gbmFtZXMpIHsgdHJ5IHsgby4iJHtufSIgPSB2OyByZXR1cm4gdHJ1ZSB9IGNhdGNoIChU
+          aHJvd2FibGUgaWdub3JlZCkgeyB9IH0KICByZXR1cm4gZmFsc2UKfQoKZ3JhZGxlLnNldHRpbmdzRXZhbHVhdGVkIHsgc2V0dGlu
+          Z3MgLT4KICBpZiAoZW52WydLQl9KSVRQQUNLJ10gPT0gJzEnKSB7CiAgICB0cnkgeyBzZXR0aW5ncy5kZXBlbmRlbmN5UmVzb2x1
+          dGlvbk1hbmFnZW1lbnQucmVwb3NpdG9yaWVzIHsgbWF2ZW4geyB1cmwgPSAnaHR0cHM6Ly9qaXRwYWNrLmlvJyB9IH0gfQogICAg
+          Y2F0Y2ggKFRocm93YWJsZSB0KSB7IHByaW50bG4gImtiOiBnYWdhbCBtZW5hbWJhaCBKaXRQYWNrOiAke3QubWVzc2FnZX0iIH0K
+          ICB9Cn0KCmFsbHByb2plY3RzIHsgUHJvamVjdCBwIC0+CiAgLy8gbGludCB0aWRhayBwZXJsdSB1bnR1ayBtZW1idWF0IEFQSyDi
+          hpIgYnVpbGQgamF1aCBsZWJpaCBjZXBhdAogIHAudGFza3MuY29uZmlndXJlRWFjaCB7IHQgLT4gaWYgKHQubmFtZS5zdGFydHNX
+          aXRoKCdsaW50JykpIHQuZW5hYmxlZCA9IGZhbHNlIH0KCiAgaWYgKGVudlsnS0JfU0tJUE1FVEEnXSA9PSAnMScpIHsKICAgIHAu
+          dGFza3MuY29uZmlndXJlRWFjaCB7IHQgLT4KICAgICAgaWYgKHQuY2xhc3MubmFtZS5jb250YWlucygnS290bGluQ29tcGlsZScp
+          KSB7CiAgICAgICAgdHJ5IHsgdC5jb21waWxlck9wdGlvbnMuZnJlZUNvbXBpbGVyQXJncy5hZGQoJy1Yc2tpcC1tZXRhZGF0YS12
+          ZXJzaW9uLWNoZWNrJykgfQogICAgICAgIGNhdGNoIChUaHJvd2FibGUgaWdub3JlZCkgeyB0cnkgeyB0LmtvdGxpbk9wdGlvbnMu
+          ZnJlZUNvbXBpbGVyQXJncyArPSBbJy1Yc2tpcC1tZXRhZGF0YS12ZXJzaW9uLWNoZWNrJ10gfSBjYXRjaCAoVGhyb3dhYmxlIGln
+          bm9yZWQyKSB7IH0gfQogICAgICB9CiAgICB9CiAgfQoKICAvLyBkaWRhZnRhcmthbiBTRUJFTFVNIHNjcmlwdCBwcm9qZWN0IGRp
+          ZXZhbHVhc2kg4oaSIGphbGFuIHNldGVsYWggRFNMIHByb2plY3QsIHNlYmVsdW0gQUdQIG1lbmd1bmNpIHZhcmlhbgogIHAuYWZ0
+          ZXJFdmFsdWF0ZSB7CiAgICBkZWYgYSA9IHAuZXh0ZW5zaW9ucy5maW5kQnlOYW1lKCdhbmRyb2lkJykKICAgIGlmIChhID09IG51
+          bGwgfHwgIXAucGx1Z2lucy5oYXNQbHVnaW4oJ2NvbS5hbmRyb2lkLmFwcGxpY2F0aW9uJykpIHJldHVybgogICAgdHJ5IHsKICAg
+          ICAgZGVmIHNjID0gbnVsbAogICAgICBpZiAoS0VZU1RPUkUgJiYgbmV3IEZpbGUoS0VZU1RPUkUpLmV4aXN0cygpKSB7CiAgICAg
+          ICAgc2MgPSBhLnNpZ25pbmdDb25maWdzLm1heWJlQ3JlYXRlKCdrYlNpZ24nKQogICAgICAgIHNjLnN0b3JlRmlsZSA9IG5ldyBG
+          aWxlKEtFWVNUT1JFKTsgc2Muc3RvcmVQYXNzd29yZCA9ICdhbmRyb2lkJzsgc2Mua2V5QWxpYXMgPSAna2InOyBzYy5rZXlQYXNz
+          d29yZCA9ICdhbmRyb2lkJwogICAgICB9CiAgICAgIGEuYnVpbGRUeXBlcy5jb25maWd1cmVFYWNoIHsgYnQgLT4KICAgICAgICBp
+          ZiAoYnQubmFtZSA9PSAncmVsZWFzZScpIHsKICAgICAgICAgIHNldFByb3AoYnQsIFsnaXNNaW5pZnlFbmFibGVkJywgJ21pbmlm
+          eUVuYWJsZWQnXSwgTUlOSUZZKQogICAgICAgICAgc2V0UHJvcChidCwgWydpc1Nocmlua1Jlc291cmNlcycsICdzaHJpbmtSZXNv
+          dXJjZXMnXSwgTUlOSUZZKQogICAgICAgICAgc2V0UHJvcChidCwgWydpc0RlYnVnZ2FibGUnLCAnZGVidWdnYWJsZSddLCBmYWxz
+          ZSkKICAgICAgICAgIGlmIChNSU5JRlkpIHsKICAgICAgICAgICAgdHJ5IHsgaWYgKGJ0LnByb2d1YXJkRmlsZXMuaXNFbXB0eSgp
+          KSBidC5wcm9ndWFyZEZpbGVzKGEuZ2V0RGVmYXVsdFByb2d1YXJkRmlsZSgncHJvZ3VhcmQtYW5kcm9pZC1vcHRpbWl6ZS50eHQn
+          KSkgfSBjYXRjaCAoVGhyb3dhYmxlIGlnbm9yZWQpIHsgfQogICAgICAgICAgICBpZiAoRVhUUkFfUFJPICE9IG51bGwgJiYgRVhU
+          UkFfUFJPLmxlbmd0aCgpID4gMCkgYnQucHJvZ3VhcmRGaWxlcyhFWFRSQV9QUk8pCiAgICAgICAgICB9CiAgICAgICAgICBpZiAo
+          c2MgIT0gbnVsbCkgYnQuc2lnbmluZ0NvbmZpZyA9IHNjCiAgICAgICAgfQogICAgICB9CiAgICAgIGRlZiBwayA9IG51bGwKICAg
+          ICAgdHJ5IHsgcGsgPSBhLnBhY2thZ2luZyB9IGNhdGNoIChUaHJvd2FibGUgaWdub3JlZCkgeyB9CiAgICAgIGlmIChwayA9PSBu
+          dWxsKSB7IHRyeSB7IHBrID0gYS5wYWNrYWdpbmdPcHRpb25zIH0gY2F0Y2ggKFRocm93YWJsZSBpZ25vcmVkKSB7IH0gfQogICAg
+          ICBpZiAocGsgIT0gbnVsbCkgewogICAgICAgIHRyeSB7CiAgICAgICAgICBbJy9EZWJ1Z1Byb2Jlc0t0LmJpbicsICcva290bGlu
+          LXRvb2xpbmctbWV0YWRhdGEuanNvbicsICcvTUVUQS1JTkYvREVQRU5ERU5DSUVTJywgJy9NRVRBLUlORi8qLnZlcnNpb24nXS5l
+          YWNoIHsgcGsucmVzb3VyY2VzLmV4Y2x1ZGVzLmFkZChpdCkgfQogICAgICAgIH0gY2F0Y2ggKFRocm93YWJsZSBpZ25vcmVkKSB7
+          IH0KICAgICAgICBpZiAoZW52WydLQl9QSUNLRklSU1QnXSA9PSAnMScpIHsKICAgICAgICAgIHRyeSB7IHBrLnJlc291cmNlcy5w
+          aWNrRmlyc3RzLmFkZCgnKionKTsgcGsuam5pTGlicy5waWNrRmlyc3RzLmFkZCgnKiovKi5zbycpIH0gY2F0Y2ggKFRocm93YWJs
+          ZSBpZ25vcmVkKSB7IH0KICAgICAgICB9CiAgICAgIH0KICAgIH0gY2F0Y2ggKFRocm93YWJsZSB0KSB7IHByaW50bG4gImtiOiBp
+          bml0IHNjcmlwdCBkaWxld2F0aSBkaSAke3AucGF0aH06ICR7dC5tZXNzYWdlfSIgfQogIH0KfQ==
+          KB_B64
+          base64 -d > /tmp/kb/autofix.sh << 'KB_B64'
+          IyEvdXNyL2Jpbi9lbnYgYmFzaAojID09PT09IEtPVExJTiBCVUlMRCDigJQgQVVUTy1GSVggSEVMUEVSIChkaS1zb3VyY2Ugb2xl
+          aCBzdGVwIGJ1aWxkKSA9PT09PQpta2RpciAtcCAvdG1wL2tiCkZJWEVTPSgpOyBHUkFETEVfRVhUUkE9KCk7IEtCX0FSR1M9KCk7
+          IEtCX0dSQURMRT0iJHtLQl9HUkFETEU6LS4vZ3JhZGxld30iOyBLQl9UQVNLPSIke0tCX1RBU0s6LWFzc2VtYmxlUmVsZWFzZX0i
+          CkpES19DVVI9IiR7SkRLX0NVUjotMjF9IgpKVk1fWE1YPSIke0pWTV9YTVg6LTRnfSIKS0JfTUlOSUZZPSIke0tCX01JTklGWTot
+          MX0iCktCX0pJVFBBQ0s9MDsgS0JfU0tJUE1FVEE9MDsgS0JfUElDS0ZJUlNUPTAKUkVUUllfTkVUPTA7IEFUVEVNUFRTPTAKRVhU
+          UkFfUFJPPS90bXAva2IvZXh0cmEtcnVsZXMucHJvCjogPiAiJEVYVFJBX1BSTyIKCl9oYXMoKSAgeyBsb2NhbCBrPSIkMSIgYTsg
+          Zm9yIGEgaW4gIiR7RklYRVNbQF19IjsgZG8gWyAiJGEiID0gIiRrIiBdICYmIHJldHVybiAwOyBkb25lOyByZXR1cm4gMTsgfQpf
+          bWFyaygpIHsgRklYRVMrPSgiJDEiKTsgZWNobyAiJDIiID4+IC90bXAva2IvZml4ZXMudHh0OyBlY2hvICIgIPCflKcgQVVUTy1G
+          SVg6ICQyIjsgfQpfZ2ZpbGVzKCkgeyBmaW5kIC4gXCggLW5hbWUgYnVpbGQuZ3JhZGxlIC1vIC1uYW1lIGJ1aWxkLmdyYWRsZS5r
+          dHMgLW8gLW5hbWUgbGlicy52ZXJzaW9ucy50b21sIFwpIC1ub3QgLXBhdGggJyovYnVpbGQvKicgLW5vdCAtcGF0aCAnLi8uZ3Jh
+          ZGxlLyonIDI+L2Rldi9udWxsOyB9Cl9zZGttKCkgeyBpZiBjb21tYW5kIC12IHNka21hbmFnZXIgPi9kZXYvbnVsbCAyPiYxOyB0
+          aGVuIGVjaG8gc2RrbWFuYWdlcjsgZWxzZSBlY2hvICIke0FORFJPSURfSE9NRTotL3Vzci9sb2NhbC9saWIvYW5kcm9pZC9zZGt9
+          L2NtZGxpbmUtdG9vbHMvbGF0ZXN0L2Jpbi9zZGttYW5hZ2VyIjsgZmk7IH0KX3Nka19pbnN0YWxsKCkgeyBsb2NhbCBTTTsgU009
+          IiQoX3Nka20pIjsgeWVzIDI+L2Rldi9udWxsIHwgIiRTTSIgLS1saWNlbnNlcyA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZTsgIiRT
+          TSIgIiRAIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZTsgfQpfc2V0X251bSgpIHsgICAjICQxID0gY29tcGlsZVNka3xtaW5TZGss
+          ICQyID0gYW5na2EgYmFydQogIGxvY2FsIGtleT0iJDEiIHY9IiQyIiBmCiAgZm9yIGYgaW4gJChfZ2ZpbGVzKTsgZG8gc2VkIC1p
+          IC1FICIvJHtrZXl9L0kgcy8oW14wLTlBLVphLXpfLl0pWzAtOV17Mn0oW14wLTldfFwkKS9cMSR7dn1cMi8iICIkZiIgMj4vZGV2
+          L251bGwgfHwgdHJ1ZTsgZG9uZQp9Cl91c2VfamRrKCkgeyAgICMgJDEgPSAxN3wyMQogIGxvY2FsIHZhcj0iSkFWQV9IT01FXyR7
+          MX1fWDY0IiBoCiAgaD0iJHshdmFyfSIKICBpZiBbIC1uICIkaCIgXSAmJiBbIC1kICIkaCIgXTsgdGhlbiBleHBvcnQgSkFWQV9I
+          T01FPSIkaCI7IGV4cG9ydCBQQVRIPSIkaC9iaW46JFBBVEgiOyBKREtfQ1VSPSIkMSI7IHJldHVybiAwOyBmaQogIHJldHVybiAx
+          Cn0KCiMgcmV0dXJuIDAgPSBhZGEgcGVydWJhaGFuIC8gbGF5YWsgZGktcmV0cnksIDEgPSB0aWRhayBhZGEgeWFuZyBiaXNhIGRp
+          LWZpeAphcHBseV9hdXRvZml4KCkgewogIGxvY2FsIExPRz0iJDEiIENIPTEgbiBtIG1yCgogICMgMSkgTWVtb3JpIEdyYWRsZS9L
+          b3RsaW4ga3VyYW5nCiAgaWYgZ3JlcCAtcUUgIkphdmEgaGVhcCBzcGFjZXxHQyBvdmVyaGVhZCBsaW1pdCBleGNlZWRlZHxPdXRP
+          Zk1lbW9yeUVycm9yfE1ldGFzcGFjZXxFeHBpcmluZyBEYWVtb258ZGFlbW9uIGRpc2FwcGVhcmVkIiAiJExPRyIgJiYgISBfaGFz
+          IG9vbTsgdGhlbgogICAgSlZNX1hNWD02ZzsgX21hcmsgb29tICJtZW1vcmkgR3JhZGxlIGRpbmFpa2thbiBrZSA2IEdCIjsgQ0g9
+          MAogIGZpCgogICMgMikgVmVyc2kgSkRLIHRpZGFrIGNvY29rCiAgaWYgZ3JlcCAtcUUgIlVuc3VwcG9ydGVkIGNsYXNzIGZpbGUg
+          bWFqb3IgdmVyc2lvbnxDb3VsZCBub3QgZGV0ZXJtaW5lIGphdmEgdmVyc2lvbiIgIiRMT0ciICYmIFsgIiRKREtfQ1VSIiA9ICIy
+          MSIgXSAmJiAhIF9oYXMgamRrMTc7IHRoZW4KICAgIGlmIF91c2VfamRrIDE3OyB0aGVuIF9tYXJrIGpkazE3ICJwaW5kYWgga2Ug
+          SkRLIDE3IChHcmFkbGUgcHJvamVjdCBiZWx1bSBzdXBwb3J0IEpESyAyMSkiOyBDSD0wOyBmaQogIGVsaWYgZ3JlcCAtcUUgIlVu
+          c3VwcG9ydGVkQ2xhc3NWZXJzaW9uRXJyb3J8cmVxdWlyZXMgSmF2YSAoMjF8MjIpfEphdmEgMjEiICIkTE9HIiAmJiBbICIkSkRL
+          X0NVUiIgPSAiMTciIF0gJiYgISBfaGFzIGpkazIxOyB0aGVuCiAgICBpZiBfdXNlX2pkayAyMTsgdGhlbiBfbWFyayBqZGsyMSAi
+          cGluZGFoIGtlIEpESyAyMSAocHJvamVjdCBidXR1aCBKYXZhIGxlYmloIGJhcnUpIjsgQ0g9MDsgZmkKICBmaQoKICAjIDMpIEtv
+          bXBvbmVuIEFuZHJvaWQgU0RLCiAgbj0kKGdyZXAgLW9QICJGYWlsZWQgdG8gZmluZCB0YXJnZXQgd2l0aCBoYXNoIHN0cmluZyAn
+          YW5kcm9pZC1cS1swLTldKyIgIiRMT0ciIHwgc29ydCAtbiB8IHRhaWwgLTEpCiAgaWYgWyAteiAiJG4iIF07IHRoZW4gbj0kKGdy
+          ZXAgLW9QICJGYWlsZWQgdG8gZmluZCBQbGF0Zm9ybSBTREsgd2l0aCBwYXRoOiBwbGF0Zm9ybXM7YW5kcm9pZC1cS1swLTldKyIg
+          IiRMT0ciIHwgc29ydCAtbiB8IHRhaWwgLTEpOyBmaQogIGlmIFsgLW4gIiRuIiBdICYmICEgX2hhcyAicGxhdCRuIjsgdGhlbiBf
+          c2RrX2luc3RhbGwgInBsYXRmb3JtczthbmRyb2lkLSRuIjsgX21hcmsgInBsYXQkbiIgIkFuZHJvaWQgU0RLIHBsYXRmb3JtICRu
+          IGRpcGFzYW5nIG90b21hdGlzIjsgQ0g9MDsgZmkKCiAgbT0kKGdyZXAgLW9QICJGYWlsZWQgdG8gZmluZCBCdWlsZCBUb29scyBy
+          ZXZpc2lvbiBcS1swLTkuXSsiICIkTE9HIiB8IHRhaWwgLTEpCiAgaWYgWyAtbiAiJG0iIF0gJiYgISBfaGFzICJidCRtIjsgdGhl
+          biBfc2RrX2luc3RhbGwgImJ1aWxkLXRvb2xzOyRtIjsgX21hcmsgImJ0JG0iICJidWlsZC10b29scyAkbSBkaXBhc2FuZyBvdG9t
+          YXRpcyI7IENIPTA7IGZpCgogIG09JChncmVwIC1vUCAiTm8gdmVyc2lvbiBvZiBOREsgbWF0Y2hlZCB0aGUgcmVxdWVzdGVkIHZl
+          cnNpb24gXEtbMC05Ll0rIiAiJExPRyIgfCB0YWlsIC0xKQogIGlmIFsgLW4gIiRtIiBdICYmICEgX2hhcyAibmRrJG0iOyB0aGVu
+          IF9zZGtfaW5zdGFsbCAibmRrOyRtIjsgX21hcmsgIm5kayRtIiAiTkRLICRtIGRpcGFzYW5nIG90b21hdGlzIjsgQ0g9MDsgZmkK
+          CiAgbT0kKGdyZXAgLW9QICJDTWFrZSAnXEtbMC05Ll0rKD89JyB3YXMgbm90IGZvdW5kKSIgIiRMT0ciIHwgdGFpbCAtMSkKICBp
+          ZiBbIC1uICIkbSIgXSAmJiAhIF9oYXMgImNtYWtlJG0iOyB0aGVuIF9zZGtfaW5zdGFsbCAiY21ha2U7JG0iOyBfbWFyayAiY21h
+          a2UkbSIgIkNNYWtlICRtIGRpcGFzYW5nIG90b21hdGlzIjsgQ0g9MDsgZmkKCiAgaWYgZ3JlcCAtcWlFICJsaWNlbltjc11lcz8g
+          KGhhdmV8aGFzKSBub3QgYmVlbiBhY2NlcHRlZHxGYWlsZWQgdG8gaW5zdGFsbCB0aGUgZm9sbG93aW5nIEFuZHJvaWQgU0RLIHBh
+          Y2thZ2VzIiAiJExPRyIgJiYgISBfaGFzIGxpY2Vuc2VzOyB0aGVuCiAgICBfc2RrX2luc3RhbGwgInBsYXRmb3JtLXRvb2xzIjsg
+          X21hcmsgbGljZW5zZXMgImxpc2Vuc2kgQW5kcm9pZCBTREsgZGl0ZXJpbWEgb3RvbWF0aXMiOyBDSD0wCiAgZmkKCiAgIyA0KSBj
+          b21waWxlU2RrIC8gbWluU2RrIGJlbnRyb2sgZGVuZ2FuIGxpYnJhcnkKICBuPSQoZ3JlcCAtb1AgImNvbXBpbGUgYWdhaW5zdCB2
+          ZXJzaW9uIFxLWzAtOV0rIiAiJExPRyIgfCBzb3J0IC1uIHwgdGFpbCAtMSkKICBpZiBbIC1uICIkbiIgXSAmJiAhIF9oYXMgImNv
+          bXBpbGUkbiI7IHRoZW4gX3Nka19pbnN0YWxsICJwbGF0Zm9ybXM7YW5kcm9pZC0kbiI7IF9zZXRfbnVtIGNvbXBpbGVTZGsgIiRu
+          IjsgX21hcmsgImNvbXBpbGUkbiIgImNvbXBpbGVTZGsgZGluYWlra2FuIGtlICRuIChkaWJ1dHVoa2FuIGxpYnJhcnkpIjsgQ0g9
+          MDsgZmkKICBuPSQoZ3JlcCAtb1AgIm1pblNka1ZlcnNpb24gWzAtOV0rIGNhbm5vdCBiZSBzbWFsbGVyIHRoYW4gdmVyc2lvbiBc
+          S1swLTldKyIgIiRMT0ciIHwgc29ydCAtbiB8IHRhaWwgLTEpCiAgaWYgWyAtbiAiJG4iIF0gJiYgISBfaGFzICJtaW4kbiI7IHRo
+          ZW4gX3NldF9udW0gbWluU2RrICIkbiI7IF9tYXJrICJtaW4kbiIgIm1pblNkayBkaW5haWtrYW4ga2UgJG4gKGRpYnV0dWhrYW4g
+          bGlicmFyeSkiOyBDSD0wOyBmaQoKICAjIDUpIFI4IC8gc2hyaW5rCiAgaWYgZ3JlcCAtcUUgIk1pc3NpbmcgY2xhc3Nlcz8gZGV0
+          ZWN0ZWQgd2hpbGUgcnVubmluZyBSOHxtaXNzaW5nX3J1bGVzLnR4dCIgIiRMT0ciICYmICEgX2hhcyByOHJ1bGVzOyB0aGVuCiAg
+          ICBtcj0kKGZpbmQgLiAtbmFtZSBtaXNzaW5nX3J1bGVzLnR4dCAtcGF0aCAnKmJ1aWxkKicgMj4vZGV2L251bGwgfCBoZWFkIC0z
+          KQogICAgaWYgWyAtbiAiJG1yIiBdOyB0aGVuIGNhdCAkbXIgPj4gIiRFWFRSQV9QUk8iOyBlbHNlIGVjaG8gIi1kb250d2FybiAq
+          KiIgPj4gIiRFWFRSQV9QUk8iOyBmaQogICAgX21hcmsgcjhydWxlcyAiYXR1cmFuIFI4IC1kb250d2FybiBkaXRhbWJhaGthbiBv
+          dG9tYXRpcyI7IENIPTAKICBlbGlmIGdyZXAgLXFFICJSODp8UHJvR3VhcmR8RXhlY3V0aW9uIGZhaWxlZCBmb3IgdGFzayAnW14n
+          XSoobWluaWZ5fHNocmlua1Jlc3xTaHJpbmtSZXMpIiAiJExPRyIgJiYgWyAiJEtCX01JTklGWSIgPSAiMSIgXSAmJiAhIF9oYXMg
+          bm9taW5pZnk7IHRoZW4KICAgIEtCX01JTklGWT0wOyBfbWFyayBub21pbmlmeSAiUjgvc2hyaW5rIGRpbWF0aWthbiBrYXJlbmEg
+          cHJvamVjdCB0aWRhayBrb21wYXRpYmVsIChBUEsgbGViaWggYmVzYXIpIjsgQ0g9MAogIGZpCgogICMgNikgS290bGluIC8gSlZN
+          IHRhcmdldAogIGlmIGdyZXAgLXFFICJpbmNvbXBhdGlibGUgdmVyc2lvbiBvZiBLb3RsaW58SW5jb21wYXRpYmxlIChLb3RsaW4g
+          KT9tZXRhZGF0YXxtZXRhZGF0YSB2ZXJzaW9uIGlzIFswLTkuXSssIGV4cGVjdGVkIHZlcnNpb24gaXMiICIkTE9HIiAmJiAhIF9o
+          YXMgc2tpcG1ldGE7IHRoZW4KICAgIEtCX1NLSVBNRVRBPTE7IF9tYXJrIHNraXBtZXRhICJjZWsgdmVyc2kgbWV0YWRhdGEgS290
+          bGluIGRpbGV3YXRpIjsgQ0g9MAogIGZpCiAgaWYgZ3JlcCAtcUUgIkluY29uc2lzdGVudCBKVk0tdGFyZ2V0IGNvbXBhdGliaWxp
+          dHkiICIkTE9HIiAmJiAhIF9oYXMganZtdGFyZ2V0OyB0aGVuCiAgICBHUkFETEVfRVhUUkErPSgiLVBrb3RsaW4uanZtLnRhcmdl
+          dC52YWxpZGF0aW9uLm1vZGU9aWdub3JlIik7IF9tYXJrIGp2bXRhcmdldCAidmFsaWRhc2kgSlZNIHRhcmdldCBLb3RsaW4gZGlh
+          YmFpa2FuIjsgQ0g9MAogIGZpCgogICMgNykgRmlsZSBkdXBsaWthdCBzYWF0IHBhY2thZ2luZwogIGlmIGdyZXAgLXFFICJNb3Jl
+          IHRoYW4gb25lIGZpbGUgd2FzIGZvdW5kIHdpdGggT1MgaW5kZXBlbmRlbnQgcGF0aHxmaWxlcz8gZm91bmQgd2l0aCBwYXRoICd8
+          ZHVwbGljYXRlIGZpbGVzIGR1cmluZyBwYWNrYWdpbmd8RHVwbGljYXRlIHBhdGggaW4gQVBLIiAiJExPRyIgJiYgISBfaGFzIHBp
+          Y2tmaXJzdDsgdGhlbgogICAgS0JfUElDS0ZJUlNUPTE7IF9tYXJrIHBpY2tmaXJzdCAiZmlsZSBkdXBsaWthdCBkaSBBUEsgZGlz
+          ZWxlc2Fpa2FuIG90b21hdGlzIChwaWNrRmlyc3QpIjsgQ0g9MAogIGZpCgogICMgOCkgRGVwZW5kZW5zaSB0aWRhayBkaXRlbXVr
+          YW4g4oaSIHRhbWJhaCByZXBvIEppdFBhY2sKICBpZiBncmVwIC1xRSAiQ291bGQgbm90IChmaW5kfHJlc29sdmUpICIgIiRMT0ci
+          ICYmICEgX2hhcyBqaXRwYWNrOyB0aGVuCiAgICBLQl9KSVRQQUNLPTE7IF9tYXJrIGppdHBhY2sgInJlcG9zaXRvcnkgSml0UGFj
+          ayBkaXRhbWJhaGthbiI7IENIPTAKICBmaQoKICAjIDlhKSBUYXNrIGFzc2VtYmxlIHZhcmlhbiB0aWRhayBhZGEgLyBtb2R1bCBz
+          YWxhaCDihpIgYnVpbGQgc2VtdWEgdmFyaWFuCiAgaWYgZ3JlcCAtcUUgIlRhc2sgJ1teJ10qYXNzZW1ibGVbQS1aYS16XSonIG5v
+          dCBmb3VuZHxDYW5ub3QgbG9jYXRlIHRhc2tzIHRoYXQgbWF0Y2giICIkTE9HIiAmJiBbICIkS0JfVEFTSyIgIT0gImFzc2VtYmxl
+          IiBdICYmICEgX2hhcyB0YXNrOyB0aGVuCiAgICBLQl9UQVNLPSJhc3NlbWJsZSI7IF9tYXJrIHRhc2sgInRhc2sgdmFyaWFuIGto
+          dXN1cyB0aWRhayBhZGEg4oaSIGJ1aWxkIHNlbXVhIHZhcmlhbiAoYXNzZW1ibGUpIjsgQ0g9MAogIGZpCgogICMgOSkgR2FuZ2d1
+          YW4gamFyaW5nYW4gc2VtZW50YXJhIOKGkiBjb2JhIGxhZ2kKICBpZiBncmVwIC1xRSAiUmVhZCB0aW1lZCBvdXR8Q29ubmVjdGlv
+          biByZXNldHxDb3VsZCBub3QgKEdFVHxIRUFEKXxQcmVtYXR1cmUgZW5kIG9mIENvbnRlbnQtTGVuZ3RofFJlY2VpdmVkIHN0YXR1
+          cyBjb2RlIDVbMC05XVswLTldfFJlbW90ZSBob3N0IHRlcm1pbmF0ZWR8U1NMSGFuZHNoYWtlfENvbm5lY3QgdGltZWQgb3V0IiAi
+          JExPRyIgJiYgWyAiJFJFVFJZX05FVCIgLWx0IDIgXTsgdGhlbgogICAgUkVUUllfTkVUPSQoKFJFVFJZX05FVCsxKSk7IF9tYXJr
+          ICJuZXQkUkVUUllfTkVUIiAiZ2FuZ2d1YW4gamFyaW5nYW4gc2FhdCB1bmR1aCBkZXBlbmRlbnNpIOKAlCBjb2JhIGxhZ2kiOyBz
+          bGVlcCA4OyBDSD0wCiAgZmkKICByZXR1cm4gJENICn0KCiMgcGVtYWthaWFuOiBzZXQgS0JfR1JBRExFLCBLQl9UQVNLLCBLQl9B
+          UkdTIGxhbHUgcGFuZ2dpbCBidWlsZF93aXRoX2F1dG9maXgKYnVpbGRfd2l0aF9hdXRvZml4KCkgewogIGxvY2FsIGF0dGVtcHQ9
+          MCBtYXg9NCByYwogIFsgIiR7S0JfQVVUT0ZJWDotdHJ1ZX0iID0gImZhbHNlIiBdICYmIG1heD0xCiAgd2hpbGUgOjsgZG8KICAg
+          IGF0dGVtcHQ9JCgoYXR0ZW1wdCsxKSk7IEFUVEVNUFRTPSRhdHRlbXB0OyBlY2hvICIkYXR0ZW1wdCIgPiAvdG1wL2tiL2F0dGVt
+          cHRzCiAgICBlY2hvICLilrYgQnVpbGQgcGVyY29iYWFuICRhdHRlbXB0LyRtYXggKEpESyAkSkRLX0NVUiDigKIgWG14JEpWTV9Y
+          TVgg4oCiIFI4ICQoWyAiJEtCX01JTklGWSIgPSAiMSIgXSAmJiBlY2hvIG9uIHx8IGVjaG8gb2ZmKSkiCiAgICBleHBvcnQgS0Jf
+          TUlOSUZZIEtCX0pJVFBBQ0sgS0JfU0tJUE1FVEEgS0JfUElDS0ZJUlNUIEtCX0VYVFJBX1BSTz0iJEVYVFJBX1BSTyIKICAgIHNl
+          dCArZQogICAgIiRLQl9HUkFETEUiICIkS0JfVEFTSyIgIiR7S0JfQVJHU1tAXX0iICItRG9yZy5ncmFkbGUuanZtYXJncz0tWG14
+          JHtKVk1fWE1YfSAtWFg6TWF4TWV0YXNwYWNlU2l6ZT0xZyAtWFg6K1VzZVBhcmFsbGVsR0MgLURmaWxlLmVuY29kaW5nPVVURi04
+          IiAiLVBrb3RsaW4uZGFlbW9uLmp2bS5vcHRpb25zPS1YbXgzZyIgIiR7R1JBRExFX0VYVFJBW0BdfSIgMj4mMSB8IHRlZSBidWls
+          ZF9sb2cudHh0CiAgICByYz0ke1BJUEVTVEFUVVNbMF19CiAgICBzZXQgLWUKICAgIGlmIFsgIiRyYyIgLWVxIDAgXTsgdGhlbiBl
+          Y2hvICIkS0JfTUlOSUZZIiA+IC90bXAva2IvbWluaWZ5OyByZXR1cm4gMDsgZmkKICAgIGlmIFsgIiRhdHRlbXB0IiAtZ2UgIiRt
+          YXgiIF07IHRoZW4gcmV0dXJuIDE7IGZpCiAgICBlY2hvICLimqAgQnVpbGQgZ2FnYWwg4oCUIG1lbmNhcmkgYXV0by1maXjigKYi
+          CiAgICBpZiBhcHBseV9hdXRvZml4IGJ1aWxkX2xvZy50eHQ7IHRoZW4gZWNobyAi8J+UgSBNZW5jb2JhIHVsYW5nIHNldGVsYWgg
+          YXV0by1maXjigKYiOyBlbHNlIGVjaG8gIih0aWRhayBhZGEgYXV0by1maXggeWFuZyBjb2NvaykiOyBlY2hvICIkS0JfTUlOSUZZ
+          IiA+IC90bXAva2IvbWluaWZ5OyByZXR1cm4gMTsgZmkKICBkb25lCn0KCiMgY2FyaSBBUEsgaGFzaWwgYnVpbGQgZGkgcHJvamVj
+          dCBtYW5hIHB1bjogdXRhbWFrYW4geWFuZyBiYXJ1IGRpYnVhdCAmIGNvY29rIGRlbmdhbiB0aXBlIGJ1aWxkLCBhbWJpbCB5YW5n
+          IHRlcmJlc2FyCmZpbmRfYXBrKCkgewogIGxvY2FsIFc9IiQxIiBhbGwgcHJlZgogIGFsbD0kKGZpbmQgLiAtcGF0aCAnKi9idWls
+          ZC9vdXRwdXRzL2Fway8qJyAtbmFtZSAnKi5hcGsnIC1ub3QgLW5hbWUgJyphbmRyb2lkVGVzdConIC1ub3QgLXBhdGggJyovYW5k
+          cm9pZFRlc3QvKicgLW5ld2VyIC90bXAva2Ivc3RhcnQgMj4vZGV2L251bGwpCiAgWyAteiAiJGFsbCIgXSAmJiBhbGw9JChmaW5k
+          IC4gLXBhdGggJyovYnVpbGQvb3V0cHV0cy9hcGsvKicgLW5hbWUgJyouYXBrJyAtbm90IC1uYW1lICcqYW5kcm9pZFRlc3QqJyAt
+          bm90IC1wYXRoICcqL2FuZHJvaWRUZXN0LyonIDI+L2Rldi9udWxsKQogIFsgLXogIiRhbGwiIF0gJiYgcmV0dXJuIDAKICBwcmVm
+          PSQocHJpbnRmICclc1xuJyAiJGFsbCIgfCBncmVwIC1pICIkVyIgfHwgdHJ1ZSkKICBbIC16ICIkcHJlZiIgXSAmJiBwcmVmPSIk
+          YWxsIgogIHByaW50ZiAnJXNcbicgIiRwcmVmIiB8IHhhcmdzIC1kICdcbicgbHMgLVMgfCBoZWFkIC0xCn0=
+          KB_B64
           bash -n /tmp/kb/autofix.sh && echo "✅ Auto-fix helper siap"
 
       - name: Build APK
         run: |
           cd "$PROJECT_DIR"
           source /tmp/kb/autofix.sh
+          touch /tmp/kb/start; sleep 1
           export KB_AUTOFIX="${{ inputs.autofix }}"
           BT="${{ inputs.build_type }}"
           [ "$BT" = "apk-debug" ] && VAR=Debug || VAR=Release
+          W=$(echo "$VAR" | tr 'A-Z' 'a-z')
           if [ "${{ inputs.abi }}" = "both" ]; then ABI="arm64-v8a,armeabi-v7a"; else ABI="arm64-v8a"; fi
-          if [ -n "$APP_MODULE" ]; then TASK=":${APP_MODULE//\//:}:assemble$VAR"; else TASK="assemble$VAR"; fi
-          if [ -x ./gradlew ] && [ "${NO_WRAPPER:-}" != "true" ]; then G=./gradlew; else G=gradle; fi
-          echo "Task: $TASK • ABI: $ABI • Auto-fix: $KB_AUTOFIX • Gradle: $G"
+          if [ -n "$APP_MODULE" ]; then KB_TASK=":${APP_MODULE//\//:}:assemble$VAR"; else KB_TASK="assemble$VAR"; fi
+          if [ -x ./gradlew ] && [ "${NO_WRAPPER:-}" != "true" ]; then KB_GRADLE=./gradlew; else KB_GRADLE=gradle; fi
+          KB_ARGS=(-I /tmp/kb/init.gradle --console=plain --warning-mode=none --parallel --build-cache --max-workers=4
+                   -Dorg.gradle.vfs.watch=false -Pkotlin.incremental=false "-Pandroid.injected.build.abi=$ABI")
+          echo "Task: $KB_TASK • ABI: $ABI • Auto-fix: $KB_AUTOFIX • Gradle: $KB_GRADLE"
           [ "$VAR" = "Debug" ] && export KB_MINIFY=0
-          if ! build_with_autofix $G "$TASK" -I /tmp/kb/init.gradle --console=plain --warning-mode=none \
-               --parallel --build-cache --max-workers=4 -Dorg.gradle.vfs.watch=false -Pkotlin.incremental=false \
-               "-Pandroid.injected.build.abi=$ABI"; then
+          fail() {
             echo "###BOT_ERROR_START###"
-            echo "❌ Build APK ${VAR} gagal (auto-fix dicoba: $(cat /tmp/kb/fixes.txt 2>/dev/null | paste -sd ',' - || true))."
+            echo "$1"
+            [ -s /tmp/kb/fixes.txt ] && echo "Auto-fix dicoba: $(paste -sd ',' /tmp/kb/fixes.txt)"
             echo ""
-            grep -E "^e: |error:|FAILURE|What went wrong|Execution failed|Could not|BUILD FAILED|Unresolved reference|not found" build_log.txt | sort -u | tail -25 || tail -30 build_log.txt
+            "${@:2}"
             echo "###BOT_ERROR_END###"
             exit 1
+          }
+          if ! build_with_autofix; then
+            fail "❌ Build ${VAR} gagal (task $KB_TASK)." bash -c 'grep -E "^e: |error:|What went wrong|Execution failed|Could not|BUILD FAILED|Unresolved reference|not found" build_log.txt | sort -u | tail -14 || tail -14 build_log.txt'
           fi
-          echo "✅ Build APK ${VAR} selesai"
+          APK=$(find_apk "$W")
+          if [ -z "$APK" ] && [ "$KB_TASK" != "assemble$VAR" ]; then
+            echo "⚠ APK tidak ada di lokasi standar — coba task root 'assemble$VAR'"
+            KB_TASK="assemble$VAR"; build_with_autofix || true; APK=$(find_apk "$W")
+          fi
+          if [ -z "$APK" ]; then
+            fail "Build selesai tapi file APK tidak ditemukan (task $KB_TASK, modul app: '${APP_MODULE:-<root>}')." bash -c "echo 'Isi build/outputs:'; find . -path '*/build/outputs/*' -type f 2>/dev/null | head -8; echo 'Akhir log build:'; tail -8 build_log.txt"
+          fi
+          echo "$APK" > /tmp/kb/apk_path
+          echo "✅ Build ${VAR} selesai → $APK ($(du -h "$APK" | cut -f1))"
 
       - name: Prepare Output Files
         run: |
           cd "$PROJECT_DIR"
           mkdir -p "$GITHUB_WORKSPACE/output"
           BT="${{ inputs.build_type }}"; [ "$BT" = "apk-debug" ] && W=debug || W=release
-          SRC="${APP_MODULE:-.}/build/outputs/apk"
-          APK=$(find "$SRC" -name "*.apk" -not -name "*androidTest*" 2>/dev/null | grep -i "/$W\|$W/" | xargs -r ls -S | head -1)
-          [ -z "$APK" ] && APK=$(find . -path "*/build/outputs/apk/*" -name "*.apk" -not -name "*androidTest*" | xargs -r ls -S | head -1)
-          if [ -z "$APK" ]; then echo "###BOT_ERROR_START###"; echo "APK tidak ditemukan setelah build."; echo "###BOT_ERROR_END###"; exit 1; fi
+          APK="$(cat /tmp/kb/apk_path)"
           OUT="$GITHUB_WORKSPACE/output/${APP_NAME}_${W}_$(date +%Y%m%d_%H%M%S).apk"
           cp "$APK" "$OUT"
           SIZE=$(stat -c%s "$OUT")
